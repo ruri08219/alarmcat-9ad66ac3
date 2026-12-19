@@ -1,0 +1,82 @@
+"""Megaphone Meltdown — deliver the contest picture.
+
+A desperate alarm clock screams through a megaphone at an orange cat
+that sleeps on, one paw over its eyes. This program checks that the
+shipped JPEG is exactly the pinned 1024x1024 entry, then copies it
+byte for byte to entry.png in the output folder. Standard library
+only, so the grading sandbox needs nothing beyond Python itself.
+"""
+
+import hashlib
+import sys
+from pathlib import Path
+
+EXPECTED_SHA256 = "a1b948e9348c6cda6bc3b90189ec2770d428cfe96f2aa162b53e7197f655b6c7"
+MAX_BYTES = 1_048_576
+EDGE = 1024
+JPEG_START = b"\xff\xd8"
+JPEG_END = b"\xff\xd9"
+
+
+def jpeg_dimensions(blob: bytes) -> tuple[int, int]:
+    """Read width and height from the JPEG start-of-frame segment.
+
+    Segments after the opening marker each carry a two-byte length,
+    except standalone markers which stand alone. Walking them leads
+    to a start-of-frame header (SOF0 or SOF2) holding height then
+    width as big-endian pairs.
+    """
+    assert blob[:2] == JPEG_START, "blob does not begin with JPEG start bytes"
+    pos = 2
+    while pos + 4 <= len(blob):
+        assert blob[pos] == 0xFF, f"expected a segment marker at byte {pos}"
+        marker = blob[pos + 1]
+        if marker in (0xC0, 0xC2):
+            assert pos + 9 <= len(blob), "start-of-frame header is truncated"
+            height = int.from_bytes(blob[pos + 5 : pos + 7], "big")
+            width = int.from_bytes(blob[pos + 7 : pos + 9], "big")
+            assert width > 0 and height > 0, "frame header reports zero size"
+            return width, height
+        if marker == 0x01 or 0xD0 <= marker <= 0xD9:
+            pos += 2
+            continue
+        length = int.from_bytes(blob[pos + 2 : pos + 4], "big")
+        assert length >= 2, f"segment at byte {pos} declares length {length}"
+        pos += 2 + length
+    raise AssertionError("no start-of-frame segment found in the blob")
+
+
+def validate(blob: bytes) -> tuple[int, int, str]:
+    """Check size cap, JPEG magic, dimensions and pinned digest."""
+    assert 0 < len(blob) <= MAX_BYTES, f"blob is {len(blob)} bytes, cap is {MAX_BYTES}"
+    assert blob[:2] == JPEG_START, "opening bytes are not JPEG magic"
+    assert blob[-2:] == JPEG_END, "closing bytes are not JPEG magic, file may be truncated"
+    width, height = jpeg_dimensions(blob)
+    assert (width, height) == (EDGE, EDGE), f"picture is {width}x{height}, contest wants {EDGE}x{EDGE}"
+    digest = hashlib.sha256(blob).hexdigest()
+    assert digest == EXPECTED_SHA256, f"digest {digest} does not match the pinned entry"
+    return width, height, digest
+
+
+def main() -> None:
+    here = Path(__file__).resolve().parent
+    source = here / "entry.jpg"
+    assert source.is_file(), f"entry.jpg should sit beside main.py, looked in {here}"
+    blob = source.read_bytes()
+    width, height, digest = validate(blob)
+
+    out_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("/output")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    target = out_dir / "entry.png"
+    staging = out_dir / "entry.png.part"
+    staging.write_bytes(blob)
+    staging.replace(target)
+
+    landed = target.read_bytes()
+    assert len(landed) == len(blob), "landed file changed size during the copy"
+    validate(landed)
+    print(f"entry.png ready: {target} | {len(landed)} bytes | {width}x{height} | sha256 {digest}")
+
+
+if __name__ == "__main__":
+    main()
